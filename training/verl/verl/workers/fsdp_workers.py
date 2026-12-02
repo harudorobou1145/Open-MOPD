@@ -748,7 +748,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             with FSDP.summon_full_params(self.actor_module_fsdp, writeback=False):
                 params = {name: value.detach().cpu().clone()
                           for name, value in self.actor_module_fsdp.module.state_dict().items()
-                          if name.endswith((".delta", *(f".base_lut{bits}" for bits in range(2, 9))))}
+                          if name.endswith((".indices", ".delta", *(f".base_lut{bits}" for bits in range(2, 9))))}
         else:
             params = self.actor_module_fsdp.state_dict()
 
@@ -964,6 +964,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update")
     def update_actor(self, data: DataProto):
         assert self._is_actor
+        anyprecision = self.config.model.get("anyprecision")
+        realign_interval = int(anyprecision.get("bf16_realign_interval", 0)) if anyprecision else 0
+        preserve_w2 = anyprecision.get("bf16_realign_preserve_w2", False) if anyprecision else False
+        if realign_interval < 0:
+            raise ValueError("bf16_realign_interval must be nonnegative")
+        if preserve_w2 and not realign_interval:
+            raise ValueError("bf16_realign_preserve_w2 requires a positive bf16_realign_interval")
+        if realign_interval and self.config.actor.fsdp_config.get("sharding_strategy") != "no_shard":
+            raise ValueError("BF16 index realignment requires FSDP no_shard")
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.actor_module_fsdp)
         if self._is_offload_optimizer:
@@ -977,6 +986,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             with Timer(name="update_policy", logger=None) as timer:
                 metrics = self.actor.update_policy(data=data)
             delta_time = timer.last
+            if realign_interval:
+                global_step = data.meta_info["actor_global_step"]
+                if global_step > 0 and global_step % realign_interval == 0:
+                    self._realign_anyprecision_indices(global_step, preserve_w2=preserve_w2)
             global_num_tokens = data.meta_info["global_token_num"]
             estimated_flops, promised_flops = self.flops_counter.estimate_flops(global_num_tokens, delta_time)
             metrics["perf/mfu/actor"] = (
@@ -1004,6 +1017,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
 
         return output
+
+    @torch.no_grad()
+    def _realign_anyprecision_indices(self, global_step, *, preserve_w2):
+        from any_precision.trainable import BF16HierarchicalReassigner, TrainableAnyPrecisionLinear
+
+        if dist.get_rank() == 0:
+            if not hasattr(self, "_bf16_reassigner"):
+                self._bf16_reassigner = BF16HierarchicalReassigner(
+                    self.actor_module_fsdp, self.config.model.path
+                )
+            changed = self._bf16_reassigner.step(preserve_w2=preserve_w2)
+        for module in self.actor_module_fsdp.modules():
+            if isinstance(module, TrainableAnyPrecisionLinear):
+                dist.broadcast(module.indices, src=0)
+        if dist.get_rank() == 0:
+            print(
+                f"BF16 realignment after actor step {global_step}: {changed} changed indices "
+                f"(preserve_w2={preserve_w2})",
+                flush=True,
+            )
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="rollout"))
     @DistProfiler.annotate(color="red", role="rollout_generate")

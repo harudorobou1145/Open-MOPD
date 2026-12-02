@@ -85,6 +85,26 @@ def load_checkpoint(checkpoint):
     return restored if rank == 0 else None
 
 
+@torch.no_grad()
+def load_rae_matgptq_slice(model, weights, targets, master_bits, bits):
+    from src.quant_utils_matgpqt import dequantize
+
+    for name in targets:
+        prefix = 'model.layers.'
+        if not name.startswith(prefix):
+            raise ValueError(f'Unexpected MatGPTQ projection: {name}')
+        layer = model.model.language_model.layers.get_submodule(name.removeprefix(prefix))
+        data = torch.load(weights / name / 'data.pt', map_location='cpu', weights_only=True)
+        codes, scale, zero = data['qweight'], data['scale'], data['zero']
+        if codes.shape != layer.weight.shape:
+            raise ValueError(f'MatGPTQ weight shape mismatch: {name}')
+        decoded = dequantize(codes.reshape(*scale.shape, -1), scale[..., None], zero[..., None],
+                             master_bits, bits).reshape_as(codes)
+        if data['perm'] is not None:
+            decoded = decoded[:, data['perm'].argsort()]
+        layer.weight.copy_(decoded)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Compare pre/post MOPD WikiText-2 test perplexity.')
     parser.add_argument('--model', default='/workspace/my_project/models/Qwen3.5-0.8B',
@@ -109,6 +129,14 @@ def main():
                         help='checkpoint 中安装的完整位宽集合（如 2 3 4 5 6 7 8），用于严格匹配 state_dict')
     parser.add_argument('--max-blocks', type=int,
                         help='仅评测前 N 个块（用于快速冒烟验证）')
+    parser.add_argument('--baseline-only', action='store_true',
+                        help='仅评测蒸馏前的 AnyPrecision 学生，不加载 checkpoint')
+    parser.add_argument('--matgptq-run', type=Path,
+                        help='MatGPTQ run directory containing quant_manifest.json and weights/')
+    parser.add_argument('--realign-bf16', action='store_true',
+                        help=argparse.SUPPRESS)
+    parser.add_argument('--preserve-w2', action='store_true',
+                        help='Evaluate the checkpoint after reassigning its indices against --model')
     parser.add_argument('--standalone-model',
                         help='若指定该路径，则跳过 AnyPrecision 学生改造，直接评测该独立模型')
     parser.add_argument('--quant-backend',
@@ -121,14 +149,25 @@ def main():
                         help='--include-teachers 模式下的 W8 教师路径')
     args = parser.parse_args()
 
+    if args.matgptq_run and (args.include_teachers or args.standalone_model or args.baseline_only
+                             or args.realign_bf16 or args.preserve_w2):
+        parser.error('--matgptq-run cannot be combined with other evaluation modes')
+    if args.matgptq_run and any(not 2 <= bits <= 8 for bits in args.precisions):
+        parser.error('--matgptq-run supports evaluation precisions 2 through 8')
     if args.include_teachers and args.precisions != [4, 8]:
         parser.error('--include-teachers currently requires --precisions 4 8')
+    if args.baseline_only and (args.include_teachers or args.standalone_model):
+        parser.error('--baseline-only requires AnyPrecision student evaluation without --include-teachers')
+    if args.realign_bf16 and (args.baseline_only or args.standalone_model or args.include_teachers):
+        parser.error('--realign-bf16 requires a student checkpoint without other evaluation stages')
+    if args.preserve_w2 and not args.realign_bf16:
+        parser.error('--preserve-w2 requires --realign-bf16')
     if args.sequence_length < 2 or (args.max_blocks is not None and args.max_blocks < 1):
         parser.error('sequence-length >= 2 and max-blocks >= 1 required')
 
     # 若 checkpoint 是分布式目录，先由所有 rank 协同还原完整权重，非 0 号进程完成后直接退出
     checkpoint_state = None
-    if not args.standalone_model and Path(args.checkpoint).is_dir():
+    if not (args.standalone_model or args.baseline_only or args.matgptq_run) and Path(args.checkpoint).is_dir():
         checkpoint_state = load_checkpoint(args.checkpoint)
         if checkpoint_state is None:
             return
@@ -165,7 +204,8 @@ def main():
                     protocol='Non-overlapping blocks, include final partial block, omit each block first token; '
                              'no chat template or added special tokens; summed FP32 token cross entropy.',
                     dtype='FP32 model and delta with BF16 autocast', model=args.model,
-                    cache=args.cache, checkpoint=args.checkpoint, precisions=args.precisions,
+                    cache=args.cache, checkpoint=None if args.baseline_only else args.checkpoint,
+                    precisions=args.precisions,
                     cuda_visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES'),
                     smoke_test=args.max_blocks is not None,
                     standalone_model=args.standalone_model,
@@ -175,7 +215,19 @@ def main():
     (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
 
     # 构建待测模型：独立模型直接加载，AnyPrecision 学生则先加载 FP32 基座再替换可训练共享码本层
-    if args.standalone_model:
+    if args.matgptq_run:
+        quant = json.loads((args.matgptq_run / 'quant_manifest.json').read_text())
+        weights = args.matgptq_run / 'weights'
+        if Path(quant['model']).resolve() != Path(args.model).resolve():
+            raise ValueError('MatGPTQ and evaluation model paths differ')
+        if len(quant['targets']) != 150 or {path.parent.name for path in weights.glob('*/data.pt')} != set(quant['targets']):
+            raise ValueError('Incomplete MatGPTQ weight coverage')
+        manifest.update(cache=None, checkpoint=None, matgptq_run=str(args.matgptq_run),
+                        dtype='FP32 model and dequantized MatGPTQ weights with BF16 autocast')
+        (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        model = Qwen3_5ForConditionalGeneration.from_pretrained(
+            args.model, dtype=torch.float32, attn_implementation='sdpa')
+    elif args.standalone_model:
         candidate_config = AutoConfig.from_pretrained(args.standalone_model)
         if args.quant_backend:
             candidate_config.quantization_config['backend'] = args.quant_backend
@@ -199,17 +251,33 @@ def main():
 
     results = []
     stages = ('before', 'after', 'teacher') if args.include_teachers else ('before', 'after')
-    if args.standalone_model:
+    if args.matgptq_run:
+        stages = ('matgptq',)
+    elif args.standalone_model:
         stages = ('standalone',)
+    elif args.baseline_only:
+        stages = ('before',)
+    elif args.realign_bf16:
+        stages = ('realigned',)
 
     # 按阶段（训练前 delta=0 -> 训练后加载 checkpoint -> 可选教师）与位宽逐一计算精确 PPL
     for stage in stages:
-        if stage == 'after':
+        if stage in ('after', 'realigned'):
             state = checkpoint_state if checkpoint_state is not None else load_checkpoint(args.checkpoint)
             model.load_state_dict(state, strict=True)
             checkpoint_state = None
             del state
+        if stage == 'realigned':
+            from any_precision.trainable import BF16HierarchicalReassigner
+
+            changed = BF16HierarchicalReassigner(model, args.model).step(preserve_w2=args.preserve_w2)
+            manifest.update(realignment='BF16 hierarchical index reassignment',
+                            preserve_w2=args.preserve_w2, indices_changed=changed)
+            (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+            print(f'Realigned indices: {changed}', flush=True)
         for bits in ((None,) if args.standalone_model else args.precisions):
+            if stage == 'matgptq':
+                load_rae_matgptq_slice(model, weights, quant['targets'], max(quant['bitwidth_options']), bits)
             if stage == 'teacher':
                 del model
                 torch.cuda.empty_cache()
@@ -235,7 +303,7 @@ def main():
             total_nll = 0.0
             total_tokens = 0
             # 学生模型通过 student_precision 上下文切换当前前向使用的位宽码本
-            precision_context = nullcontext() if stage in ('teacher', 'standalone') else student_precision(model, bits)
+            precision_context = nullcontext() if stage in ('teacher', 'standalone', 'matgptq') else student_precision(model, bits)
             with torch.inference_mode(), precision_context:
                 for index, block in enumerate(blocks, 1):
                     inputs = block.to('cuda')

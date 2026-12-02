@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import warnings
+from copy import copy
 from dataclasses import asdict, dataclass
 from typing import Optional
 
@@ -24,7 +25,13 @@ import torch.distributed
 from accelerate import init_empty_weights
 from omegaconf import DictConfig
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import ShardedOptimStateDictConfig, ShardedStateDictConfig, StateDictType
+from torch.distributed.fsdp import (
+    ShardedOptimStateDictConfig,
+    ShardedStateDictConfig,
+    ShardingStrategy,
+    StateDictType,
+)
+from torch.distributed.fsdp._common_utils import clean_tensor_name
 from transformers import GenerationConfig, PreTrainedTokenizer, ProcessorMixin
 from transformers.dynamic_module_utils import custom_object_save
 
@@ -38,6 +45,50 @@ from .checkpoint_manager import BaseCheckpointManager
 # Setup logging
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _no_shard_cpu_state_dict(model):
+    """Export with FSDP naming, restoring original buffer dtypes on the CPU."""
+    buffer_dtypes = {}
+    original_policies = []
+    hooks = []
+
+    def copy_to_cpu_before_fsdp_posthook(_module, state, prefix, _metadata):
+        for key, value in state.items():
+            if key.startswith(prefix) and isinstance(value, torch.Tensor) and value.device.type != "cpu":
+                snapshot = value.detach().cpu()
+                snapshot._has_been_cloned = True
+                state[key] = snapshot
+
+    try:
+        for name, module in model.named_modules():
+            if not isinstance(module, FSDP):
+                continue
+            hooks.append(module._fsdp_wrapped_module.register_state_dict_post_hook(copy_to_cpu_before_fsdp_posthook))
+            if not module._mixed_precision_enabled_for_buffers():
+                continue
+            prefix = clean_tensor_name(f"{name}.") if name else ""
+            buffer_dtypes.update(
+                (prefix + clean_tensor_name(key), dtype)
+                for key, dtype in module._buffer_name_to_orig_dtype.items()
+                if key not in module._ignored_buffer_names
+            )
+            original_policies.append((module, module.mixed_precision))
+            module.mixed_precision = copy(module.mixed_precision)
+            module.mixed_precision.buffer_dtype = None
+        state = model.state_dict()
+    finally:
+        for hook in hooks:
+            hook.remove()
+        for module, policy in original_policies:
+            module.mixed_precision = policy
+    for value in state.values():
+        if isinstance(value, torch.Tensor) and getattr(value, "_has_been_cloned", False):
+            del value._has_been_cloned
+    for name, dtype in buffer_dtypes.items():
+        if name in state:
+            state[name] = state[name].to(device="cpu", dtype=dtype)
+    return state
 
 
 @dataclass
@@ -227,8 +278,17 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 extra_path = os.path.join(local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt")
 
                 if self.should_save_model:
-                    model_state_dict = self.model.state_dict()
+                    if (
+                        os.getenv("MOPD_NO_SHARD_CPU_CHECKPOINT") == "1"
+                        and isinstance(self.model, FSDP)
+                        and all(module.sharding_strategy == ShardingStrategy.NO_SHARD
+                                for module in FSDP.fsdp_modules(self.model))
+                    ):
+                        model_state_dict = _no_shard_cpu_state_dict(self.model)
+                    else:
+                        model_state_dict = self.model.state_dict()
                     torch.save(model_state_dict, model_path)
+                    del model_state_dict
                     log_with_rank(f"Saved model to {os.path.abspath(model_path)}", rank=self.rank, logger=logger)
 
                 if self.should_save_optimizer:

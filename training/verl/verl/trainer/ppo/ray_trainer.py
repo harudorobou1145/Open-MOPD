@@ -3624,6 +3624,7 @@ class RayPPOTrainer:
                                 else:
                                     metrics["actor/adaptive_kl_loss_missing_reward"] = 1
                             batch.meta_info["actor_kl_loss_coef"] = float(actor_config.kl_loss_coef)
+                            batch.meta_info["actor_global_step"] = self.global_steps
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)

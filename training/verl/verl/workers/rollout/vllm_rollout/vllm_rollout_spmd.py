@@ -727,7 +727,7 @@ class vLLMRollout(BaseRollout):
             from any_precision.integrations.vllm.control import update_from_actor
 
             state = {name: value.detach().cpu() for name, value in weights
-                     if name.endswith((".delta", *(f".base_lut{bits}" for bits in range(2, 9))))}
+                     if name.endswith((".indices", ".delta", *(f".base_lut{bits}" for bits in range(2, 9))))}
             self.inference_engine.reset_prefix_cache()
             self.inference_engine.apply_model(lambda model: update_from_actor(model, state.items()))
             return
